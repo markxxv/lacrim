@@ -4,7 +4,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { TexturePass } from 'three/addons/postprocessing/TexturePass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 const logoUrl = new URL('../assets/lacrim_logo.svg', import.meta.url).href;
 
@@ -306,14 +307,128 @@ new SVGLoader().load(logoUrl, (data) => {
   logo.position.set(0, 0.1, 0);
 });
 
+// ----------------------------------------------------------- lens blur (DoF)
+// Thin-lens circle of confusion + gather bokeh. Defaults mimic a fast 50 mm
+// prime wide open (f/1.4, Zeiss-like: round, smooth discs, slight cat-eye
+// towards the corners). Try ?f=2.8 or ?f=8 in the URL to stop it down.
+const FSTOP = Math.min(16, Math.max(1, parseFloat(new URLSearchParams(location.search).get('f')) || 1.4));
+
+const dofMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tColor: { value: null },
+    tDepth: { value: null },
+    res: { value: new THREE.Vector2(1, 1) },
+    near: { value: camera.near },
+    far: { value: camera.far },
+    focus: { value: 19 },
+    fstop: { value: FSTOP },
+    maxCoc: { value: 0.085 }, // as a fraction of image height
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+  `,
+  fragmentShader: /* glsl */ `
+    #include <packing>
+    #define SAMPLES 160
+    uniform sampler2D tColor;
+    uniform sampler2D tDepth;
+    uniform vec2 res;
+    uniform float near, far, focus, fstop, maxCoc;
+    varying vec2 vUv;
+
+    float linZ(vec2 uv) {
+      return -perspectiveDepthToViewZ(texture2D(tDepth, uv).x, near, far);
+    }
+    // thin lens: coc ~ (1/N) * |z - focus| / z   (fraction of image height)
+    float cocOf(float z) {
+      return min(maxCoc, (0.075 / fstop) * abs(z - focus) / z);
+    }
+    float ign(vec2 p) { // interleaved gradient noise, hides the sample pattern
+      return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    }
+
+    void main() {
+      float H = res.y;
+      vec3 c0 = texture2D(tColor, vUv).rgb;
+      float z0 = linZ(vUv);
+      float coc0 = cocOf(z0) * H;
+
+      float R = maxCoc * H;
+      vec2 uvc = vUv - 0.5;
+      vec2 rd = normalize(uvc * res + 1e-4);          // radial direction (px space)
+      vec2 tg = vec2(-rd.y, rd.x);
+      float edge = smoothstep(0.25, 1.0, length(uvc * vec2(res.x / res.y, 1.0)));
+      float catEye = 1.0 - 0.45 * edge;               // barrel clips the disc sideways
+
+      float w0 = 1.0 / max(coc0 * coc0, 1.0);
+      vec3 acc = c0 * w0;
+      float wsum = w0;
+      float rot = ign(gl_FragCoord.xy) * 6.2831853;
+
+      for (int i = 0; i < SAMPLES; i++) {
+        float fi = float(i);
+        float r = sqrt((fi + 0.5) / float(SAMPLES)) * R;
+        float a = fi * 2.39996323 + rot;
+        vec2 o = vec2(cos(a), sin(a)) * r;
+        vec2 oc = rd * dot(o, rd) + tg * dot(o, tg) * catEye;
+        vec2 suv = vUv + oc / res;
+        vec3 cs = texture2D(tColor, suv).rgb;
+        float zs = linZ(suv);
+        float cocS = cocOf(zs) * H;
+        // a sample behind the centre pixel must not smear over it
+        if (zs > z0) cocS = min(cocS, coc0 + 1.5);
+        float w = clamp(cocS - r + 0.5, 0.0, 1.0) / max(cocS * cocS, 1.0);
+        float lum = dot(cs, vec3(0.2126, 0.7152, 0.0722));
+        float hi = smoothstep(0.9, 3.5, lum);
+        // bright highlights become discs, with a faint brighter rim
+        w *= 1.0 + 5.0 * hi + 0.6 * hi * smoothstep(0.7, 1.0, r / max(cocS, 1.0));
+        acc += cs * w;
+        wsum += w;
+      }
+      gl_FragColor = vec4(acc / wsum, 1.0);
+    }
+  `,
+  depthTest: false,
+  depthWrite: false,
+});
+const dofQuad = new FullScreenQuad(dofMaterial);
+
+function makeTargets() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const w = Math.max(1, size.x), h = Math.max(1, size.y);
+  const depth = new THREE.DepthTexture(w, h);
+  depth.type = THREE.UnsignedIntType;
+  const sceneRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthTexture: depth, samples: 4 });
+  const dofRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType });
+  return { sceneRT, dofRT };
+}
+let { sceneRT, dofRT } = makeTargets();
+dofMaterial.uniforms.tColor.value = sceneRT.texture;
+dofMaterial.uniforms.tDepth.value = sceneRT.depthTexture;
+dofMaterial.uniforms.res.value.set(sceneRT.width, sceneRT.height);
+
 // ----------------------------------------------------------- post-process
 const composer = new EffectComposer(renderer);
-composer.addPass(new RenderPass(scene, camera));
-const bokeh = new BokehPass(scene, camera, { focus: 19, aperture: 0.00009, maxblur: 0.014 });
-composer.addPass(bokeh);
+const texturePass = new TexturePass(dofRT.texture);
+composer.addPass(texturePass);
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.5, 0.95);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
+
+function renderFrame() {
+  // 1) scene -> HDR target with depth
+  renderer.setRenderTarget(sceneRT);
+  renderer.clear();
+  renderer.render(scene, camera);
+  // 2) lens blur, focused on the logo (the origin)
+  dofMaterial.uniforms.focus.value = camera.position.length();
+  renderer.setRenderTarget(dofRT);
+  dofQuad.render(renderer);
+  renderer.setRenderTarget(null);
+  // 3) bloom + tone mapping
+  composer.render();
+}
 
 // ---------------------------------------------------------------- loop
 const clock = new THREE.Clock();
@@ -340,7 +455,7 @@ function frame(t) {
   dust.rotation.z = time * 0.01;
   glow.intensity = 12 + Math.pow(Math.max(0, Math.sin(time * 2.1)), 12) * 8;
   controls.update();
-  composer.render();
+  renderFrame();
 }
 renderer.setAnimationLoop(frame);
 
@@ -349,7 +464,14 @@ addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
+  sceneRT.dispose(); dofRT.dispose();
+  ({ sceneRT, dofRT } = makeTargets());
+  dofMaterial.uniforms.tColor.value = sceneRT.texture;
+  dofMaterial.uniforms.tDepth.value = sceneRT.depthTexture;
+  dofMaterial.uniforms.res.value.set(sceneRT.width, sceneRT.height);
+  texturePass.map = dofRT.texture;
+  texturePass.uniforms.tDiffuse.value = dofRT.texture;
 });
 
 // test hook: lets headless runs render a single still without the live loop
-window.__lacrim = { renderer, scene, camera, composer, renderOnce: () => composer.render(), stop: () => renderer.setAnimationLoop(null) };
+window.__lacrim = { renderer, scene, camera, composer, renderOnce: () => renderFrame(), stop: () => renderer.setAnimationLoop(null) };
