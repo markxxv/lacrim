@@ -20,5 +20,6 @@
     "orbit": 1,
     "seed": 42
   },
-  "dust": { "count": 2600, "size": 0.045, "spread": 12 }
+  "dust": { "count": 2600, "size": 0.045, "spread": 12 },
+  "quality": { "supersample": 2, "grain": 0.025 }
 }

@@ -10,6 +10,7 @@ Shattered ruby heart with the silver LACRIM logo, rendered in real time with [Th
 - **Heart** — a solid, puffy 3D heart (icosphere pushed onto the implicit heart surface, flat-shaded into cut-gem facets), cleft at the top and shattered into plates. The front shell is broken open around the logo, which sits inside and bursts out of it.
 - **Shards and dust** — ruby shards (some huge, close to the lens) and a cloud of red particles. Everything that is not the heart or the logo is blurred, and the further from the heart, the stronger the blur.
 - **Look** — custom studio environment map, ACES tone mapping and bloom.
+- **Anti-aliasing** — the scene is rendered supersampled (2x by default) with MSAA, downsampled with a highlight-weighted gaussian so bright metal edges stay smooth, then SMAA and a light film grain. All adjustable in the drawer under "Качество изображения".
 
 Drag to orbit a little, move the mouse for parallax.
 

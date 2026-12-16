@@ -23,6 +23,7 @@ export const DEFAULTS = {
     seed: 42,
   },
   dust: { count: 2600, size: 0.045, spread: 12 },
+  quality: { supersample: 2, grain: 0.025 },
 };
 
 // Controls shown in the drawer
@@ -74,6 +75,14 @@ export const SCHEMA = [
       { k: 'count', label: 'Количество', min: 0, max: 8000, step: 50 },
       { k: 'size', label: 'Размер', min: 0.01, max: 0.15, step: 0.005 },
       { k: 'spread', label: 'Разлёт', min: 3, max: 20, step: 0.1 },
+    ],
+  },
+  {
+    key: 'quality',
+    title: 'Качество изображения',
+    items: [
+      { k: 'supersample', label: 'Суперсэмплинг (сглаживание)', min: 1, max: 3, step: 0.25 },
+      { k: 'grain', label: 'Киноплёнка (зерно)', min: 0, max: 0.08, step: 0.001 },
     ],
   },
 ];

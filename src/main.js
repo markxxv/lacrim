@@ -4,6 +4,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { TexturePass } from 'three/addons/postprocessing/TexturePass.js';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { DEFAULTS, SCHEMA, mergeParams } from './params.js';
@@ -321,7 +323,7 @@ function rebuildDust() {
     if (!arr.length) return;
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-    dustMats[b].size = D.size * BAND_SCALE[b];
+    dustMats[b].size = D.size * BAND_SCALE[b] * (b === 0 ? superSample() : 1);
     const pts = new THREE.Points(g, dustMats[b]);
     pts.layers.set(layerOf(b));
     dustGroup.add(pts);
@@ -378,13 +380,24 @@ new SVGLoader().load(logoUrl, (data) => {
 
 // ----------------------------------------------------- render targets
 const rtOpts = { type: THREE.HalfFloatType };
-let mainRT, compRT, bandRT = [], tmpRT = [], blurredRT = [];
+let mainRT, compRT, dsRT, bandRT = [], tmpRT = [], blurredRT = [];
+// supersample factor, limited by the GPU's max texture size
+function superSample() {
+  const sz = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const cap = renderer.capabilities.maxTextureSize / Math.max(sz.x, sz.y, 1);
+  return Math.max(1, Math.min(params.quality.supersample, cap));
+}
 function makeTargets() {
-  for (const t of [mainRT, compRT, ...bandRT, ...tmpRT, ...blurredRT]) t && t.dispose();
+  for (const t of [mainRT, compRT, dsRT, ...bandRT, ...tmpRT, ...blurredRT]) t && t.dispose();
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   const w = Math.max(2, size.x), h = Math.max(2, size.y);
-  mainRT = new THREE.WebGLRenderTarget(w, h, { ...rtOpts, samples: 4 });
-  compRT = new THREE.WebGLRenderTarget(w, h, rtOpts);
+  const ss = superSample();
+  const sw = Math.round(w * ss), sh = Math.round(h * ss);
+  mainRT = new THREE.WebGLRenderTarget(sw, sh, { ...rtOpts, samples: 4 });
+  compRT = new THREE.WebGLRenderTarget(sw, sh, rtOpts);
+  dsRT = new THREE.WebGLRenderTarget(w, h, rtOpts);
+  dsMaterial.uniforms.tIn.value = compRT.texture;
+  dsMaterial.uniforms.outTexel.value.set(1 / w, 1 / h);
   bandRT = []; tmpRT = []; blurredRT = [];
   for (let b = 1; b < BANDS; b++) {
     const bw = Math.max(2, Math.round(w * BAND_SCALE[b])), bh = Math.max(2, Math.round(h * BAND_SCALE[b]));
@@ -394,7 +407,7 @@ function makeTargets() {
   }
   compMaterial.uniforms.tMain.value = mainRT.texture;
   for (let b = 1; b < BANDS; b++) compMaterial.uniforms['tB' + b].value = blurredRT[b].texture;
-  if (texturePass) texturePass.map = compRT.texture;
+  if (texturePass) texturePass.map = dsRT.texture;
 }
 
 const quadVert = /* glsl */ `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
@@ -445,6 +458,44 @@ const compQuad = new FullScreenQuad(compMaterial);
 // occluders, so shards behind the heart stay hidden
 const occluderMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
 
+// "cinematic" downsample: supersampled frame -> screen size with a soft 4x4
+// gaussian, each tap weighted by 1/(1+luma) so hot highlights (silver edges)
+// cannot turn into stair-steps
+const dsMaterial = new THREE.ShaderMaterial({
+  uniforms: { tIn: { value: null }, outTexel: { value: new THREE.Vector2(1, 1) } },
+  vertexShader: quadVert,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tIn; uniform vec2 outTexel; varying vec2 vUv;
+    void main() {
+      vec3 acc = vec3(0.0); float ws = 0.0;
+      for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+        vec2 o = (vec2(float(i), float(j)) - 1.5) * 0.5;
+        float w = exp(-dot(o, o) / (2.0 * 0.42 * 0.42));
+        vec3 c = texture2D(tIn, vUv + o * outTexel).rgb;
+        w /= 1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722));
+        acc += c * w; ws += w;
+      }
+      gl_FragColor = vec4(acc / ws, 1.0);
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const dsQuad = new FullScreenQuad(dsMaterial);
+
+const grainShader = {
+  uniforms: { tDiffuse: { value: null }, amount: { value: 0.025 }, time: { value: 0 } },
+  vertexShader: quadVert,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse; uniform float amount, time; varying vec2 vUv;
+    float h(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    void main() {
+      vec4 c = texture2D(tDiffuse, vUv);
+      float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+      float n = (h(vUv * 1731.0 + time) + h(vUv * 911.0 - time) - 1.0);
+      c.rgb += n * amount * (0.35 + 1.2 * sqrt(l) * (1.0 - l)) ;
+      gl_FragColor = c;
+    }`,
+};
+
 // ----------------------------------------------------------- post-process
 const composer = new EffectComposer(renderer);
 let texturePass = null;
@@ -453,6 +504,9 @@ texturePass = new TexturePass(compRT.texture);
 composer.addPass(texturePass);
 composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.5, 0.95));
 composer.addPass(new OutputPass());
+composer.addPass(new SMAAPass(innerWidth * renderer.getPixelRatio(), innerHeight * renderer.getPixelRatio()));
+const grainPass = new ShaderPass(grainShader);
+composer.addPass(grainPass);
 
 const _v2 = new THREE.Vector2();
 const _c = new THREE.Color();
@@ -504,7 +558,11 @@ function renderFrame() {
   // 3) composite, then bloom + tone mapping
   renderer.setRenderTarget(compRT);
   compQuad.render(renderer);
+  renderer.setRenderTarget(dsRT);
+  dsQuad.render(renderer);
   renderer.setRenderTarget(null);
+  grainPass.uniforms.amount.value = params.quality.grain;
+  grainPass.uniforms.time.value = (performance.now() % 100000) * 0.001;
   composer.render();
 }
 
@@ -554,6 +612,7 @@ function applyChange(section) {
   if (section === 'blur') { rebuildShards(); rebuildDust(); }
   else if (section === 'shards') rebuildShards();
   else if (section === 'dust') rebuildDust();
+  else if (section === 'quality') { makeTargets(); rebuildDust(); }
   else if (section === 'logo') { clearTimeout(logoTimer); logoTimer = setTimeout(rebuildLogo, 120); }
 }
 rebuildShards();
