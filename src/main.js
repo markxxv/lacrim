@@ -60,8 +60,8 @@ function buildEnvironment(neutral = false) {
   card(6, 1.2, 0xffffff, 9, new THREE.Vector3(0, 14, -2));
   card(2, 10, 0xffffff, 5, new THREE.Vector3(-16, 0, 4));
   card(22, 16, 0xff1230, 1.9, new THREE.Vector3(0, 0, 16));
-  card(5, 1.4, 0xffffff, 8, new THREE.Vector3(6, 6, 15));
-  card(1.4, 9, 0xff8090, 7, new THREE.Vector3(-8, -1, 15));
+  card(5, 1.4, 0xffffff, 2.2, new THREE.Vector3(6, 6, 15));
+  card(1.4, 9, 0xff8090, 2.5, new THREE.Vector3(-8, -1, 15));
   const pmrem = new THREE.PMREMGenerator(renderer);
   const tex = pmrem.fromScene(env, 0.02).texture;
   pmrem.dispose();
@@ -80,20 +80,20 @@ scene.add(rimA);
 const rimB = new THREE.PointLight(0xff0a2a, 80, 40, 2);
 rimB.position.set(9, 5, -6);
 scene.add(rimB);
-const glow = new THREE.PointLight(0xff2244, 0, 20, 2);
-glow.position.set(0, 0, 1.5);
+const glow = new THREE.PointLight(0xff1a3a, 14, 14, 2);
+glow.position.set(0, 0.2, -1.2);
 scene.add(glow);
 
 // ----------------------------------------------------------------- ruby
 const rubyMat = new THREE.MeshPhysicalMaterial({
-  color: 0x92001a,
+  color: 0x7d0016,
   metalness: 0.0,
-  roughness: 0.04,
+  roughness: 0.07,
   ior: 1.77,
-  transmission: 0.55,
-  thickness: 1.6,
-  attenuationColor: new THREE.Color(0xff0a2a),
-  attenuationDistance: 1.4,
+  transmission: 0.72,
+  thickness: 2.6,
+  attenuationColor: new THREE.Color(0xd0001c),
+  attenuationDistance: 2.4,
   clearcoat: 1,
   clearcoatRoughness: 0.03,
   specularIntensity: 1,
@@ -111,82 +111,98 @@ shardMat.opacity = 0.82;
 shardMat.emissive = new THREE.Color(0x24000a);
 
 // ---------------------------------------------------------------- heart
-function heartShape(s = 1) {
-  const sh = new THREE.Shape();
-  // classic bezier heart, centred on (0,0), ~ 8*s wide
-  sh.moveTo(0, -4.1 * s);
-  sh.bezierCurveTo(-1.2 * s, -3.0 * s, -4.1 * s, -1.2 * s, -4.1 * s, 1.15 * s);
-  sh.bezierCurveTo(-4.1 * s, 3.05 * s, -2.7 * s, 4.05 * s, -1.65 * s, 4.05 * s);
-  sh.bezierCurveTo(-0.7 * s, 4.05 * s, -0.1 * s, 3.45 * s, 0, 2.7 * s);
-  sh.bezierCurveTo(0.1 * s, 3.45 * s, 0.7 * s, 4.05 * s, 1.65 * s, 4.05 * s);
-  sh.bezierCurveTo(2.7 * s, 4.05 * s, 4.1 * s, 3.05 * s, 4.1 * s, 1.15 * s);
-  sh.bezierCurveTo(4.1 * s, -1.2 * s, 1.2 * s, -3.0 * s, 0, -4.1 * s);
-  return sh;
+// Solid, puffy 3D heart: an icosphere is pushed onto the classic implicit
+// heart surface (Taubin), jittered a little and flat-shaded, which gives
+// the big cut-gem facets of the reference.
+const HEART_S = 3.7;
+function heartF(x, y, z) {
+  // z is "up" in the formula, y is depth
+  const a = x * x + 2.25 * y * y + z * z - 1;
+  return a * a * a - x * x * z * z * z - 0.1125 * y * y * z * z * z;
+}
+function heartRadius(dx, dy, dz) {
+  // direction is in world axes: X right, Y up, Z toward camera
+  let lo = 0, hi = 2.2;
+  for (let i = 0; i < 40; i++) {
+    const m = (lo + hi) / 2;
+    const f = heartF(dx * m, dz * m, dy * m);
+    if (f < 0) lo = m; else hi = m;
+  }
+  return lo;
 }
 
 function makeHeartGeometry() {
-  const outer = heartShape(1);
-  const inner = heartShape(0.7);
-  const hole = new THREE.Path(inner.getPoints(12).reverse().map((p) => new THREE.Vector2(p.x, p.y + 0.18)));
-  outer.holes.push(hole);
-  const g = new THREE.ExtrudeGeometry(outer, {
-    depth: 0.8,
-    bevelEnabled: true,
-    bevelThickness: 0.45,
-    bevelSize: 0.38,
-    bevelSegments: 3,
-    curveSegments: 5,
-  });
-  g.translate(0, 0, -0.55);
-  return g;
+  const ico = new THREE.IcosahedronGeometry(1, 3);
+  const pos = ico.attributes.position;
+  const jitter = new Map();
+  const rnd = mulberry(5);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).normalize();
+    const key = `${v.x.toFixed(4)},${v.y.toFixed(4)},${v.z.toFixed(4)}`;
+    if (!jitter.has(key)) jitter.set(key, 0.96 + rnd() * 0.08);
+    let r = heartRadius(v.x, v.y, v.z) * HEART_S * jitter.get(key);
+    // deepen the cleft between the two lobes
+    if (v.y > 0.15) r *= 1 - 0.32 * Math.exp(-Math.pow(v.x / 0.2, 2)) * Math.min(1, (v.y - 0.15) / 0.3);
+    pos.setXYZ(i, v.x * r * 1.3, v.y * r * 1.08 + 0.2, v.z * r * 0.72);
+  }
+  return ico;
 }
 
-// Shatter: every triangle joins the nearest of N random seeds, and each seed
-// cell is pushed outward and tilted a little — that produces the big
-// broken-glass plates of the heart.
-function shatter(geo, cells = 16, push = 0.55) {
+// Break the heart: faces join the nearest of N seeds, every cell is pushed
+// out and tilted. In a band around the logo the front shell is removed, so
+// the metal letters break out of the crystal from inside.
+function shatter(geo, cells = 18) {
   const g = geo.toNonIndexed();
   const pos = g.attributes.position;
-  const rnd = mulberry(7);
+  const rnd = mulberry(11);
   const seeds = [];
   for (let i = 0; i < cells; i++) {
     const a = rnd() * Math.PI * 2;
-    const r = Math.sqrt(rnd()) * 4.2;
+    const r = Math.sqrt(rnd()) * 3.8;
     seeds.push({
-      c: new THREE.Vector3(Math.cos(a) * r * 1.05, Math.sin(a) * r * 0.95 + 0.4, (rnd() - 0.5) * 0.6),
-      q: new THREE.Quaternion().setFromEuler(
-        new THREE.Euler((rnd() - 0.5) * 0.32, (rnd() - 0.5) * 0.32, (rnd() - 0.5) * 0.22)
-      ),
-      d: 0.15 + rnd() * push,
+      c: new THREE.Vector3(Math.cos(a) * r * 1.1, Math.sin(a) * r * 0.95 + 0.4, (rnd() - 0.5) * 3),
+      q: new THREE.Quaternion().setFromEuler(new THREE.Euler((rnd() - 0.5) * 0.22, (rnd() - 0.5) * 0.22, (rnd() - 0.5) * 0.18)),
+      d: 0.05 + rnd() * 0.32,
     });
   }
+  const keep = [];
   const tri = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   const cen = new THREE.Vector3();
   for (let t = 0; t < pos.count; t += 3) {
     cen.set(0, 0, 0);
-    for (let k = 0; k < 3; k++) {
-      tri[k].fromBufferAttribute(pos, t + k);
-      cen.add(tri[k]);
-    }
+    for (let k = 0; k < 3; k++) { tri[k].fromBufferAttribute(pos, t + k); cen.add(tri[k]); }
     cen.multiplyScalar(1 / 3);
+    // breakthrough band: jagged, wider on the sides where the logo pokes out
+    const jag = Math.sin(cen.x * 3.1) * 0.35 + Math.sin(cen.x * 7.3 + 1.7) * 0.18;
+    const band = 0.95 + jag + Math.abs(cen.x) * 0.12;
+    if (cen.z > -0.2 && Math.abs(cen.y - 0.1) < band && Math.abs(cen.x) < 5.4) continue;
     let best = seeds[0], bd = Infinity;
-    for (const s of seeds) {
-      const d = s.c.distanceToSquared(cen);
-      if (d < bd) { bd = d; best = s; }
-    }
+    for (const s of seeds) { const d = s.c.distanceToSquared(cen); if (d < bd) { bd = d; best = s; } }
     const out = best.c.clone().setZ(0).normalize();
+    // cells next to the band get blown outward away from the logo line
+    const away = new THREE.Vector3(0, Math.sign(cen.y - 0.1) * Math.max(0, 1.6 - Math.abs(cen.y - 0.1)) * 0.22, 0);
     for (let k = 0; k < 3; k++) {
-      tri[k].sub(best.c).applyQuaternion(best.q).add(best.c).addScaledVector(out, best.d);
-      pos.setXYZ(t + k, tri[k].x, tri[k].y, tri[k].z);
+      tri[k].sub(best.c).applyQuaternion(best.q).add(best.c).addScaledVector(out, best.d).add(away);
+      keep.push(tri[k].x, tri[k].y, tri[k].z);
     }
   }
-  g.computeVertexNormals();
-  return g;
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(keep, 3));
+  out.computeVertexNormals();
+  return out;
 }
 
 const heartGroup = new THREE.Group();
-const heart = new THREE.Mesh(shatter(makeHeartGeometry(), 24, 0.5), rubyMat);
+const heartGeo = shatter(makeHeartGeometry());
+const heart = new THREE.Mesh(heartGeo, rubyMat);
 heartGroup.add(heart);
+// bright facet edges: these are the sharp white-pink glints of the cut stone
+const edges = new THREE.LineSegments(
+  new THREE.EdgesGeometry(heartGeo, 14),
+  new THREE.LineBasicMaterial({ color: 0xff7a90, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+heartGroup.add(edges);
 scene.add(heartGroup);
 
 // ---------------------------------------------------------------- shards
@@ -267,16 +283,16 @@ scene.add(logo);
 
 new SVGLoader().load(logoUrl, (data) => {
   const VB = { x: -308.658, y: 127.034, w: 2012.824, h: 608.227 };
-  const targetW = 7.2;
+  const targetW = 8.6;
   const k = targetW / VB.w;
   const inner = new THREE.Group();
   for (const path of data.paths) {
     for (const shape of SVGLoader.createShapes(path)) {
       const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: 40,
+        depth: 150,
         bevelEnabled: true,
-        bevelThickness: 5,
-        bevelSize: 3.5,
+        bevelThickness: 9,
+        bevelSize: 5,
         bevelSegments: 3,
         curveSegments: 14,
       });
@@ -285,9 +301,9 @@ new SVGLoader().load(logoUrl, (data) => {
   }
   // SVG is y-down: flip, centre on the viewBox, scale to world units
   inner.scale.set(k, -k, k);
-  inner.position.set(-(VB.x + VB.w / 2) * k, (VB.y + VB.h / 2) * k, -20 * k);
+  inner.position.set(-(VB.x + VB.w / 2) * k, (VB.y + VB.h / 2) * k, -75 * k);
   logo.add(inner);
-  logo.position.set(0, 0.15, 1.5);
+  logo.position.set(0, 0.1, 0);
 });
 
 // ----------------------------------------------------------- post-process
@@ -295,7 +311,7 @@ const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
 const bokeh = new BokehPass(scene, camera, { focus: 19, aperture: 0.00009, maxblur: 0.014 });
 composer.addPass(bokeh);
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.5, 0.92);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.5, 0.95);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
@@ -322,7 +338,7 @@ function frame(t) {
     if (s.m.position.length() > 22) s.m.position.multiplyScalar(0.25);
   }
   dust.rotation.z = time * 0.01;
-  glow.intensity = 0;
+  glow.intensity = 12 + Math.pow(Math.max(0, Math.sin(time * 2.1)), 12) * 8;
   controls.update();
   composer.render();
 }
