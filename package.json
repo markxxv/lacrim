@@ -1,0 +1,18 @@
+{
+  "name": "lacrim",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LACRIM — shattered ruby heart with the silver logo, rendered in Three.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "vite": "^5.4.0"
+  }
+}
