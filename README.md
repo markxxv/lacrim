@@ -15,10 +15,14 @@ Drag to orbit a little, move the mouse for parallax.
 
 ## Run
 
+The site is plain static files (Three.js comes from a CDN via an import map), so GitHub Pages serves the repo root as is: **https://markxxv.github.io/lacrim/**
+
+Locally, any static server works:
+
 ```bash
-npm install
-npm run dev      # local dev server
-npm run build    # static build in dist/
+python3 -m http.server 8000   # then open http://localhost:8000
+# or, with hot reload:
+npm install && npm run dev
 ```
 
-This is a still approximation of a reference render, not a pixel copy: the logo shapes are exact, the ruby and shards are procedural.
+This is an approximation of a reference render, not a pixel copy: the logo shapes are exact, the ruby and shards are procedural.
