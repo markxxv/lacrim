@@ -2,11 +2,17 @@ import * as THREE from 'three';
 import { SVGLoader } from 'three/addons/loaders/SVGLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { TexturePass } from 'three/addons/postprocessing/TexturePass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { DEFAULTS, SCHEMA, mergeParams } from './params.js';
+import { createPanel } from './panel.js';
 const logoUrl = new URL('../assets/lacrim_logo.svg', import.meta.url).href;
+
+// saved look: /params.json overrides the built-in defaults
+const saved = mergeParams(DEFAULTS, await fetch(new URL('../params.json', import.meta.url)).then((r) => (r.ok ? r.json() : {})).catch(() => ({})));
+const params = mergeParams(saved, {});
 
 // ---------------------------------------------------------------- renderer
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -205,7 +211,7 @@ const edges = new THREE.LineSegments(
 heartGroup.add(edges);
 scene.add(heartGroup);
 
-// ---------------------------------------------------------------- shards
+// ---------------------------------------------------------------- helpers
 function mulberry(a) {
   return function () {
     a |= 0; a = (a + 0x6d2b79f5) | 0;
@@ -215,6 +221,24 @@ function mulberry(a) {
   };
 }
 
+// ------------------------------------------------- distance bands (blur)
+// Everything that is not the heart or the logo is sorted into BANDS layers by
+// its distance from the heart. Band 0 stays sharp and is drawn with the
+// heart; bands 1..5 are drawn separately and get a gaussian blur that grows
+// with the band, so the further a shard is from the heart, the softer it is.
+const BANDS = 6;
+const BAND_SCALE = [1, 0.5, 0.5, 0.25, 0.25, 0.25]; // render-target scale per band
+const LAYER_SHARP = 10; // band 0 lives here, bands 1..5 on layers 1..5
+const HEART_R = 3.6;
+const layerOf = (band) => (band === 0 ? LAYER_SHARP : band);
+function bandOf(p) {
+  const B = params.blur;
+  const d = Math.max(0, p.length() - HEART_R);
+  const t = Math.min(1, Math.max(0, (d - B.start) / Math.max(0.01, B.range)));
+  return Math.round(Math.pow(t, B.falloff) * (BANDS - 1));
+}
+
+// ---------------------------------------------------------------- shards
 function shardGeometry(seed) {
   const r = mulberry(seed);
   const g = new THREE.OctahedronGeometry(1, 0);
@@ -229,44 +253,81 @@ function shardGeometry(seed) {
 
 const shardGroup = new THREE.Group();
 scene.add(shardGroup);
-const shards = [];
-(function makeShards() {
-  const rnd = mulberry(42);
-  const geos = [1, 2, 3, 4].map(shardGeometry);
-  for (let i = 0; i < 130; i++) {
-    const near = i < 10; // a few huge out-of-focus shards close to the lens
-    const m = new THREE.Mesh(geos[i % geos.length], shardMat);
+let shards = [];
+const shardGeos = [1, 2, 3, 4].map(shardGeometry);
+
+function rebuildShards() {
+  for (const s of shards) shardGroup.remove(s.m);
+  shards = [];
+  const P = params.shards;
+  const rnd = mulberry(P.seed);
+  const up = new THREE.Vector3(0, 1, 0);
+  const total = P.count + P.nearCount;
+  for (let i = 0; i < total; i++) {
+    const near = i >= P.count; // a few huge shards close to the lens
+    const m = new THREE.Mesh(shardGeos[i % shardGeos.length], shardMat);
     const a = rnd() * Math.PI * 2;
-    const rad = near ? 6 + rnd() * 6 : 3.2 + rnd() * 9;
-    m.position.set(Math.cos(a) * rad * 1.3, Math.sin(a) * rad * 0.85, near ? 5 + rnd() * 6 : (rnd() - 0.5) * 8);
-    const s = near ? 0.9 + rnd() * 0.9 : 0.08 + Math.pow(rnd(), 2.2) * 0.55;
-    m.scale.setScalar(s);
-    m.rotation.set(rnd() * 6, rnd() * 6, rnd() * 6);
+    const rad = near ? 6 + rnd() * 6 : P.spreadMin + rnd() * Math.max(0, P.spreadMax - P.spreadMin);
+    const base = new THREE.Vector3(
+      Math.cos(a) * rad * P.stretchX,
+      Math.sin(a) * rad * P.stretchY,
+      near ? 5 + rnd() * 6 : (rnd() - 0.5) * P.depth
+    );
+    const sz = near
+      ? P.nearSizeMin + rnd() * (P.nearSizeMax - P.nearSizeMin)
+      : P.sizeMin + Math.pow(rnd(), P.sizePower) * Math.max(0, P.sizeMax - P.sizeMin);
+    m.scale.set(sz, sz * P.elongation, sz);
+    // random orientation, optionally turned so the tip points away from the heart
+    const qRand = new THREE.Quaternion().setFromEuler(new THREE.Euler(rnd() * 6, rnd() * 6, rnd() * 6));
+    const dir = new THREE.Vector3(base.x, base.y, 0).normalize();
+    if (rnd() < 0.5) dir.negate();
+    const qAim = new THREE.Quaternion().setFromUnitVectors(up, dir);
+    m.quaternion.copy(qRand).slerp(qAim, P.radialAlign);
+    m.position.copy(base);
+    m.layers.set(layerOf(bandOf(base)));
     shardGroup.add(m);
-    shards.push({ m, spin: new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(0.5), drift: new THREE.Vector3(m.position.x, m.position.y, 0).normalize().multiplyScalar(0.05 + rnd() * 0.1) });
+    shards.push({
+      m, base,
+      spin: new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(0.5),
+      w: 0.6 + rnd() * 0.8,
+    });
   }
-})();
+}
 
 // ------------------------------------------------------------- dust cloud
-const dust = (function () {
-  const n = 2600, rnd = mulberry(99);
-  const pos = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    const a = rnd() * Math.PI * 2, r = 1 + Math.pow(rnd(), 0.7) * 11;
-    pos[i * 3] = Math.cos(a) * r * 1.25;
-    pos[i * 3 + 1] = Math.sin(a) * r * 0.85;
-    pos[i * 3 + 2] = (rnd() - 0.5) * 10;
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  const mat = new THREE.PointsMaterial({
-    color: 0xff2a48, size: 0.045, sizeAttenuation: true, transparent: true, opacity: 0.85,
+const dustGroup = new THREE.Group();
+scene.add(dustGroup);
+let dustParts = [];
+// one material per band: the band targets are smaller, so points get a matching size
+const dustMats = BAND_SCALE.map(() =>
+  new THREE.PointsMaterial({
+    color: 0xff2a48, sizeAttenuation: true, transparent: true, opacity: 0.85,
     blending: THREE.AdditiveBlending, depthWrite: false,
+  })
+);
+function rebuildDust() {
+  for (const p of dustParts) { dustGroup.remove(p); p.geometry.dispose(); }
+  dustParts = [];
+  const D = params.dust;
+  const rnd = mulberry(99);
+  const buckets = Array.from({ length: BANDS }, () => []);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < D.count; i++) {
+    const a = rnd() * Math.PI * 2, r = 1 + Math.pow(rnd(), 0.7) * D.spread;
+    const x = Math.cos(a) * r * 1.25, y = Math.sin(a) * r * 0.85, z = (rnd() - 0.5) * 10;
+    buckets[bandOf(v.set(x, y, z))].push(x, y, z);
+  }
+  buckets.forEach((arr, b) => {
+    if (!arr.length) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+    dustMats[b].size = D.size * BAND_SCALE[b];
+    const pts = new THREE.Points(g, dustMats[b]);
+    pts.layers.set(layerOf(b));
+    dustGroup.add(pts);
+    dustParts.push(pts);
   });
-  const pts = new THREE.Points(g, mat);
-  scene.add(pts);
-  return pts;
-})();
+}
 
 // ------------------------------------------------------------------ logo
 // The SVG shapes are used 1:1 (fills + holes via SVGLoader) and extruded.
@@ -279,41 +340,173 @@ const silver = new THREE.MeshStandardMaterial({
 });
 
 const logo = new THREE.Group();
+logo.position.set(0, 0.1, 0);
 scene.add(logo);
+const VB = { x: -308.658, y: 127.034, w: 2012.824, h: 608.227 };
+let svgShapes = null;
 
-new SVGLoader().load(logoUrl, (data) => {
-  const VB = { x: -308.658, y: 127.034, w: 2012.824, h: 608.227 };
-  const targetW = 8.6;
-  const k = targetW / VB.w;
+function rebuildLogo() {
+  if (!svgShapes) return;
+  for (const c of [...logo.children]) {
+    c.traverse((o) => o.geometry && o.geometry.dispose());
+    logo.remove(c);
+  }
+  const L = params.logo;
+  const k = L.width / VB.w;
   const inner = new THREE.Group();
-  for (const path of data.paths) {
-    for (const shape of SVGLoader.createShapes(path)) {
-      const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: 150,
-        bevelEnabled: true,
-        bevelThickness: 9,
-        bevelSize: 5,
-        bevelSegments: 3,
-        curveSegments: 14,
-      });
-      inner.add(new THREE.Mesh(geo, silver));
-    }
+  for (const shape of svgShapes) {
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth: L.thickness,
+      bevelEnabled: L.bevel > 0.01,
+      bevelThickness: L.bevel * 1.8,
+      bevelSize: L.bevel,
+      bevelSegments: 3,
+      curveSegments: 14,
+    });
+    inner.add(new THREE.Mesh(geo, silver));
   }
   // SVG is y-down: flip, centre on the viewBox, scale to world units
   inner.scale.set(k, -k, k);
-  inner.position.set(-(VB.x + VB.w / 2) * k, (VB.y + VB.h / 2) * k, -75 * k);
+  inner.position.set(-(VB.x + VB.w / 2) * k, (VB.y + VB.h / 2) * k, -(L.thickness / 2) * k);
   logo.add(inner);
-  logo.position.set(0, 0.1, 0);
+}
+
+new SVGLoader().load(logoUrl, (data) => {
+  svgShapes = data.paths.flatMap((p) => SVGLoader.createShapes(p));
+  rebuildLogo();
 });
+
+// ----------------------------------------------------- render targets
+const rtOpts = { type: THREE.HalfFloatType };
+let mainRT, compRT, bandRT = [], tmpRT = [], blurredRT = [];
+function makeTargets() {
+  for (const t of [mainRT, compRT, ...bandRT, ...tmpRT, ...blurredRT]) t && t.dispose();
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const w = Math.max(2, size.x), h = Math.max(2, size.y);
+  mainRT = new THREE.WebGLRenderTarget(w, h, { ...rtOpts, samples: 4 });
+  compRT = new THREE.WebGLRenderTarget(w, h, rtOpts);
+  bandRT = []; tmpRT = []; blurredRT = [];
+  for (let b = 1; b < BANDS; b++) {
+    const bw = Math.max(2, Math.round(w * BAND_SCALE[b])), bh = Math.max(2, Math.round(h * BAND_SCALE[b]));
+    bandRT[b] = new THREE.WebGLRenderTarget(bw, bh, { ...rtOpts, samples: 4 });
+    tmpRT[b] = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
+    blurredRT[b] = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
+  }
+  compMaterial.uniforms.tMain.value = mainRT.texture;
+  for (let b = 1; b < BANDS; b++) compMaterial.uniforms['tB' + b].value = blurredRT[b].texture;
+  if (texturePass) texturePass.map = compRT.texture;
+}
+
+const quadVert = /* glsl */ `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+
+// separable gaussian on premultiplied RGBA (21 taps spanning +-3 sigma)
+const blurMaterial = new THREE.ShaderMaterial({
+  uniforms: { tIn: { value: null }, dir: { value: new THREE.Vector2() }, sigma: { value: 1 } },
+  vertexShader: quadVert,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tIn; uniform vec2 dir; uniform float sigma; varying vec2 vUv;
+    void main() {
+      vec4 acc = vec4(0.0); float ws = 0.0;
+      for (int i = -10; i <= 10; i++) {
+        float x = float(i) * 0.3;
+        float w = exp(-0.5 * x * x);
+        acc += texture2D(tIn, vUv + dir * x * sigma) * w;
+        ws += w;
+      }
+      gl_FragColor = acc / ws;
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const blurQuad = new FullScreenQuad(blurMaterial);
+
+// sharp layer + blurred bands, composited "over", far bands on top
+const compUniforms = { tMain: { value: null } };
+for (let b = 1; b < BANDS; b++) compUniforms['tB' + b] = { value: null };
+const compMaterial = new THREE.ShaderMaterial({
+  uniforms: compUniforms,
+  vertexShader: quadVert,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tMain, tB1, tB2, tB3, tB4, tB5; varying vec2 vUv;
+    void main() {
+      vec4 o = texture2D(tMain, vUv);
+      vec4 s;
+      s = texture2D(tB1, vUv); o.rgb = o.rgb * (1.0 - s.a) + s.rgb;
+      s = texture2D(tB2, vUv); o.rgb = o.rgb * (1.0 - s.a) + s.rgb;
+      s = texture2D(tB3, vUv); o.rgb = o.rgb * (1.0 - s.a) + s.rgb;
+      s = texture2D(tB4, vUv); o.rgb = o.rgb * (1.0 - s.a) + s.rgb;
+      s = texture2D(tB5, vUv); o.rgb = o.rgb * (1.0 - s.a) + s.rgb;
+      gl_FragColor = vec4(o.rgb, 1.0);
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const compQuad = new FullScreenQuad(compMaterial);
+
+// bands are rendered with the heart and logo as invisible depth-only
+// occluders, so shards behind the heart stay hidden
+const occluderMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
 
 // ----------------------------------------------------------- post-process
 const composer = new EffectComposer(renderer);
-composer.addPass(new RenderPass(scene, camera));
-const bokeh = new BokehPass(scene, camera, { focus: 19, aperture: 0.00009, maxblur: 0.014 });
-composer.addPass(bokeh);
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.5, 0.95);
-composer.addPass(bloom);
+let texturePass = null;
+makeTargets();
+texturePass = new TexturePass(compRT.texture);
+composer.addPass(texturePass);
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.5, 0.95));
 composer.addPass(new OutputPass());
+
+const _v2 = new THREE.Vector2();
+const _c = new THREE.Color();
+function renderFrame() {
+  const bg = scene.background;
+  const prevColor = renderer.getClearColor(_c).clone();
+  const prevAlpha = renderer.getClearAlpha();
+
+  // 1) heart + logo + sharp band
+  camera.layers.set(0);
+  camera.layers.enable(LAYER_SHARP);
+  renderer.setRenderTarget(mainRT);
+  renderer.clear(true, true, true);
+  renderer.render(scene, camera);
+
+  // 2) blurred bands
+  const occ = [heart];
+  logo.traverse((o) => o.isMesh && occ.push(o));
+  for (const m of occ) { m.userData.mat = m.material; m.material = occluderMat; }
+  edges.visible = false;
+  scene.background = null;
+  renderer.setClearColor(0x000000, 0);
+
+  const H = renderer.getDrawingBufferSize(_v2).y;
+  for (let b = 1; b < BANDS; b++) {
+    camera.layers.set(b);
+    camera.layers.enable(0);
+    renderer.setRenderTarget(bandRT[b]);
+    renderer.clear(true, true, true);
+    renderer.render(scene, camera);
+
+    const sigma = params.blur.strength * 0.028 * (b / (BANDS - 1)) * H * 0.5 * BAND_SCALE[b];
+    blurMaterial.uniforms.sigma.value = sigma;
+    blurMaterial.uniforms.tIn.value = bandRT[b].texture;
+    blurMaterial.uniforms.dir.value.set(1 / bandRT[b].width, 0);
+    renderer.setRenderTarget(tmpRT[b]);
+    blurQuad.render(renderer);
+    blurMaterial.uniforms.tIn.value = tmpRT[b].texture;
+    blurMaterial.uniforms.dir.value.set(0, 1 / bandRT[b].height);
+    renderer.setRenderTarget(blurredRT[b]);
+    blurQuad.render(renderer);
+  }
+  for (const m of occ) m.material = m.userData.mat;
+  edges.visible = true;
+  scene.background = bg;
+  renderer.setClearColor(prevColor, prevAlpha);
+  camera.layers.set(0);
+
+  // 3) composite, then bloom + tone mapping
+  renderer.setRenderTarget(compRT);
+  compQuad.render(renderer);
+  renderer.setRenderTarget(null);
+  composer.render();
+}
 
 // ---------------------------------------------------------------- loop
 const clock = new THREE.Clock();
@@ -322,7 +515,7 @@ addEventListener('pointermove', (e) => {
   mouse.set((e.clientX / innerWidth) * 2 - 1, -((e.clientY / innerHeight) * 2 - 1));
 });
 
-function frame(t) {
+function frame() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const time = clock.elapsedTime;
   heartGroup.rotation.y = Math.sin(time * 0.35) * 0.1 + mouse.x * 0.08;
@@ -330,17 +523,20 @@ function frame(t) {
   const beat = 1 + Math.pow(Math.max(0, Math.sin(time * 2.1)), 12) * 0.018;
   heartGroup.scale.setScalar(beat);
   logo.rotation.y = heartGroup.rotation.y * 0.6;
+  const sp = params.shards;
   for (const s of shards) {
-    s.m.rotation.x += s.spin.x * dt;
-    s.m.rotation.y += s.spin.y * dt;
-    s.m.rotation.z += s.spin.z * dt;
-    s.m.position.addScaledVector(s.drift, dt);
-    if (s.m.position.length() > 22) s.m.position.multiplyScalar(0.25);
+    s.m.rotation.x += s.spin.x * sp.spin * dt;
+    s.m.rotation.y += s.spin.y * sp.spin * dt;
+    s.m.rotation.z += s.spin.z * sp.spin * dt;
+    // orbit around the heart's axis: keeps the distance (and so the blur band) constant
+    const ang = time * 0.03 * sp.orbit * s.w;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    s.m.position.set(s.base.x * ca - s.base.y * sa, s.base.x * sa + s.base.y * ca, s.base.z);
   }
-  dust.rotation.z = time * 0.01;
+  dustGroup.rotation.z = time * 0.01;
   glow.intensity = 12 + Math.pow(Math.max(0, Math.sin(time * 2.1)), 12) * 8;
   controls.update();
-  composer.render();
+  renderFrame();
 }
 renderer.setAnimationLoop(frame);
 
@@ -349,7 +545,29 @@ addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
+  makeTargets();
+});
+
+// ------------------------------------------------------------ controls
+let logoTimer = 0;
+function applyChange(section) {
+  if (section === 'blur') { rebuildShards(); rebuildDust(); }
+  else if (section === 'shards') rebuildShards();
+  else if (section === 'dust') rebuildDust();
+  else if (section === 'logo') { clearTimeout(logoTimer); logoTimer = setTimeout(rebuildLogo, 120); }
+}
+rebuildShards();
+rebuildDust();
+const panel = createPanel({
+  params, schema: SCHEMA, defaults: saved,
+  onChange: (section) => applyChange(section),
+  onReset: () => { rebuildShards(); rebuildDust(); rebuildLogo(); },
 });
 
 // test hook: lets headless runs render a single still without the live loop
-window.__lacrim = { renderer, scene, camera, composer, renderOnce: () => composer.render(), stop: () => renderer.setAnimationLoop(null) };
+window.__lacrim = {
+  renderer, scene, camera, composer, params, panel,
+  renderOnce: () => renderFrame(),
+  stop: () => renderer.setAnimationLoop(null),
+  set: (s, k, v) => { params[s][k] = v; applyChange(s); },
+};
