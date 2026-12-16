@@ -9,7 +9,7 @@ Shattered ruby heart with the silver LACRIM logo, rendered in real time with [Th
 - **Logo** — `assets/lacrim_logo.svg` is parsed with `SVGLoader`; every path (letters, birds, thorn branch) is extruded 1:1 and rendered as brushed silver metal.
 - **Heart** — a solid, puffy 3D heart (icosphere pushed onto the implicit heart surface, flat-shaded into cut-gem facets), cleft at the top and shattered into plates. The front shell is broken open around the logo, which sits inside and bursts out of it.
 - **Shards and dust** — 130 ruby shards (some huge and out of focus near the lens) plus a cloud of red additive particles.
-- **Look** — custom studio environment map, ACES tone mapping, bloom and a custom lens-blur pass: thin-lens circle of confusion, round bokeh discs, slight cat-eye towards the corners, modelled on a fast 50 mm prime at f/1.4 focused on the logo. Open the page with `?f=2.8` or `?f=8` to stop the lens down.
+- **Look** — custom studio environment map, ACES tone mapping, depth of field (`BokehPass`) and bloom.
 
 Drag to orbit a little, move the mouse for parallax.
 
